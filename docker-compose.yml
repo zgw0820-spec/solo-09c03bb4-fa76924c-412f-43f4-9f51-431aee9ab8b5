@@ -1,0 +1,35 @@
+services:
+  meter:
+    build: .
+    image: factory-modbus-gateway:latest
+    command: python -m sample.meter_server
+    environment:
+      METER_HOST: "0.0.0.0"
+      METER_PORT: "5020"
+      # 快表 50ms / 慢表 800ms / 中速 300ms；9 号为黑表
+      METER1_DELAY_MS: "50"
+      METER2_DELAY_MS: "800"
+      METER3_DELAY_MS: "300"
+      # 9 号表默认永不回包；想看“迟到回包被丢弃”改成 e.g. 2000
+      BLACK_REPLY_AFTER_MS: "0"
+    ports:
+      - "5020:5020"
+    healthcheck:
+      cmd: ["CMD-SHELL", "python -c \"import socket,sys; s=socket.create_connection(('127.0.0.1',5020),2); s.close()\" || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  gateway:
+    image: factory-modbus-gateway:latest
+    build: .
+    depends_on:
+      meter:
+        condition: service_healthy
+    environment:
+      MODBUS_HOST: "meter"
+      MODBUS_PORT: "5020"
+      # 演示用：刻意缩小事务号池（默认生产建议 64+）
+      TID_POOL_SIZE: "3"
+    ports:
+      - "8000:8000"

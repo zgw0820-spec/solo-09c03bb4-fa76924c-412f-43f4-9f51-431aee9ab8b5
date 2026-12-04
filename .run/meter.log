@@ -1,0 +1,6 @@
+2026-12-04 11:32:14,133 INFO sample-meter: sample Modbus meter serving on 0.0.0.0:5020
+2026-12-04 11:32:14,223 INFO sample-meter: conn#1 opened from ('127.0.0.1', 60848)
+2026-12-04 11:32:14,224 INFO sample-meter: conn#1 closed
+2026-12-04 11:32:14,759 INFO sample-meter: conn#2 opened from ('127.0.0.1', 60854)
+2026-12-04 11:32:15,623 INFO sample-meter: conn#2 read tid=1 unit=2 addr=100 -> 302 (delay 800ms)
+2026-12-04 11:32:15,623 INFO sample-meter: conn#2 -> tid=1 unit=2 fc=0x03 sent
