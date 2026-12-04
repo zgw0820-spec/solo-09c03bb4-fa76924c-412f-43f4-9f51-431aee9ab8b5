@@ -38,13 +38,20 @@ class ConnectionManager:
             return name
 
     def get(self, name: str | None = None) -> ModbusConnection:
+        conn = self.lookup(name)
+        if conn.dead or not conn.alive:
+            raise ConnectionDead(f"connection '{conn.name}' is not alive")
+        return conn
+
+    def lookup(self, name: str | None = None) -> ModbusConnection:
+        """按名字取连接（含已断开的），不存在时报 KeyError。
+
+        已断开的连接仍保留在表里，以便按旧连接号查询断线时的累计统计。
+        """
         target = name or self._default_name
         if target is None or target not in self._connections:
             raise KeyError(target or "<none>")
-        conn = self._connections[target]
-        if not conn.alive:
-            raise ConnectionDead(f"connection '{target}' is not alive")
-        return conn
+        return self._connections[target]
 
     def default_name(self) -> str | None:
         return self._default_name

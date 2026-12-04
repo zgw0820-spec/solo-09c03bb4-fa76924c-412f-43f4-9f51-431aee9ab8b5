@@ -13,6 +13,7 @@ fi
 export MODBUS_HOST="${MODBUS_HOST:-127.0.0.1}"
 export MODBUS_PORT="${MODBUS_PORT:-5020}"
 export TID_POOL_SIZE="${TID_POOL_SIZE:-3}"
+export METER_CONTROL_PORT="${METER_CONTROL_PORT:-5021}"
 
 mkdir -p .run
 .venv/bin/python -m sample.meter_server > .run/meter.log 2>&1 &
@@ -31,7 +32,7 @@ echo $! > .run/gateway.pid
 
 for _ in $(seq 1 50); do
   if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1; then
-    echo "gateway ready: http://127.0.0.1:8000 (meter on :${MODBUS_PORT}, TID_POOL_SIZE=${TID_POOL_SIZE})"
+    echo "gateway ready: http://127.0.0.1:8000 (meter on :${MODBUS_PORT}, control :${METER_CONTROL_PORT}, TID_POOL_SIZE=${TID_POOL_SIZE})"
     echo "logs: .run/meter.log .run/gateway.log ; stop: ./scripts/dev-down.sh"
     exit 0
   fi

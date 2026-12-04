@@ -85,7 +85,9 @@ async def read_meter(
     try:
         conn = manager.get(connection)
     except KeyError:
-        raise HTTPException(status_code=404, detail=f"unknown connection: {connection!r}")
+        raise HTTPException(
+            status_code=404, detail=f"unknown connection: {connection!r}"
+        )
     except ConnectionDead as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
@@ -130,13 +132,17 @@ async def create_connection(body: NewConnection) -> dict:
 
 @app.get("/connections")
 async def list_connections() -> dict:
-    return {"default": manager.default_name(), "connections": manager.list_connections()}
+    return {
+        "default": manager.default_name(),
+        "connections": manager.list_connections(),
+    }
 
 
 @app.get("/connections/{name}/stats")
 async def connection_stats(name: str) -> dict:
     try:
-        conn = manager.get(name)
+        # 断线后连接仍可按旧连接号查询；这里不能用 manager.get()（它拒收死连接）
+        conn = manager.lookup(name)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"unknown connection: {name!r}")
     return {

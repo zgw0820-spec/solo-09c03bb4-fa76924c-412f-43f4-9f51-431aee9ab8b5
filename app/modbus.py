@@ -69,6 +69,70 @@ class _Pending:
     created_at: float
 
 
+class _TidPool:
+    """有界事务号池。
+
+    与裸 ``asyncio.Queue`` 的区别：连接断开时可一次性让所有“等号”的请求
+    收到 ``ConnectionDead``，而不是让它们睡到自己的截止时间；断开后
+    ``release`` 变成空操作，不会再往池里塞号（避免归还撞满/重复计数）。
+    """
+
+    def __init__(self, size: int) -> None:
+        self._size = size
+        self._free: list[int] = list(range(1, size + 1))
+        self._waiters: list[asyncio.Future[int]] = []
+        self._dead: ConnectionDead | None = None
+
+    @property
+    def available(self) -> int:
+        # 连接已死：池内虽有号也不可再分配
+        return 0 if self._dead is not None else len(self._free)
+
+    async def acquire(self, deadline: float) -> int:
+        if self._dead is not None:
+            raise ConnectionDead(str(self._dead))
+        if self._free:
+            # 先看空闲队列：临近截止时间也仍可立刻拿到现成的号
+            return self._free.pop()
+        waiter: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+        self._waiters.append(waiter)
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            return await asyncio.wait_for(waiter, timeout=remaining)
+        except TimeoutError:
+            raise PoolExhausted(
+                f"transaction id pool ({self._size}) exhausted before deadline"
+            )
+        finally:
+            try:
+                self._waiters.remove(waiter)
+            except ValueError:
+                pass
+
+    def release(self, tid: int) -> None:
+        if self._dead is not None:
+            return
+        # 优先直接交给排队的请求，避免“刚放回又被别人抢走”
+        while self._waiters:
+            waiter = self._waiters.pop(0)
+            if not waiter.done():
+                waiter.set_result(tid)
+                return
+        self._free.append(tid)
+
+    def mark_dead(self, exc: ConnectionDead) -> None:
+        if self._dead is not None:
+            return
+        self._dead = exc
+        self._free.clear()
+        waiters, self._waiters = self._waiters, []
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.set_exception(ConnectionDead(str(exc)))
+
+
 @dataclass
 class ConnStats:
     name: str
@@ -108,10 +172,12 @@ class ModbusConnection:
         self._write_lock = asyncio.Lock()
         self._alive = False
 
-        # 空闲事务号队列；Modbus TID 取值 1..65535（0 保留，避免歧义）
-        self._free_tids: asyncio.Queue[int] = asyncio.Queue(maxsize=tid_pool_size)
-        for tid in range(1, tid_pool_size + 1):
-            self._free_tids.put_nowait(tid)
+        # 连接断开后，清理动作（失败在途请求、归还 TID、关 socket）只做一次，
+        # reader 收包失败和外部 close() 都可能触发，用该异常去重。
+        self._terminal: ConnectionDead | None = None
+
+        # 空闲事务号池；Modbus TID 取值 1..65535（0 保留，避免歧义）
+        self._free_tids = _TidPool(tid_pool_size)
 
         self._pending: dict[int, _Pending] = {}
         self._graveyard: dict[int, _Grave] = {}
@@ -125,9 +191,7 @@ class ModbusConnection:
     # 生命周期
     # ------------------------------------------------------------------ #
     async def start(self) -> None:
-        self._reader, self._writer = await asyncio.open_connection(
-            self.host, self.port
-        )
+        self._reader, self._writer = await asyncio.open_connection(self.host, self.port)
         self._alive = True
         self._read_task = asyncio.create_task(
             self._read_loop(), name=f"modbus-reader[{self.name}]"
@@ -137,29 +201,42 @@ class ModbusConnection:
     def alive(self) -> bool:
         return self._alive
 
+    @property
+    def dead(self) -> bool:
+        """连接是否已终结（不再接受新请求，统计仍可按名字查询）。"""
+        return self._terminal is not None
+
     async def close(self) -> None:
         """关闭连接：失败所有在途请求，停止 reader。不影响其他连接。"""
-        if not self._alive and self._read_task is None:
+        if self._terminal is not None and self._read_task is None:
             return
-        self._alive = False
-        if self._writer is not None:
-            try:
-                self._writer.close()
-            except (OSError, RuntimeError):
-                # 关闭路径上对端已不可达也无妨，继续清理
-                pass
+        exc = self._mark_dead(f"connection '{self.name}' closed")
+        self._close_writer()
         if self._read_task is not None:
-            self._read_task.cancel()
+            task = self._read_task
+            self._read_task = None
+            if task is not asyncio.current_task():
+                task.cancel()
             try:
-                await self._read_task
-            except (asyncio.CancelledError, OSError, RuntimeError):
+                await task
+            except (asyncio.CancelledError, OSError, RuntimeError, ConnectionDead):
                 # reader 被取消或收包已断，均属关闭预期内
                 pass
-            self._read_task = None
-        self._fail_all_pending(ConnectionDead(f"connection '{self.name}' closed"))
+        self._fail_all_pending(exc)
+
+    def _mark_dead(self, reason: str) -> ConnectionDead:
+        """标记连接终结并释放 TID 池；重复调用返回同一个异常实例。"""
+        if self._terminal is None:
+            self._terminal = ConnectionDead(str(reason))
+            self._alive = False
+            self._free_tids.mark_dead(self._terminal)
+        return self._terminal
 
     async def reconnect(self) -> None:
         await self.close()
+        # 旧池已随断线终结，重连时换一个全新的池
+        self._terminal = None
+        self._free_tids = _TidPool(self.tid_pool_size)
         await self.start()
 
     def _fail_all_pending(self, exc: BaseException) -> None:
@@ -168,10 +245,6 @@ class ModbusConnection:
         for item in pending.values():
             if not item.future.done():
                 item.future.set_exception(exc)
-        # 连接死了，TID 全部重新置为空闲（墓碑保留，便于统计迟到包）
-        self._free_tids = asyncio.Queue(maxsize=self.tid_pool_size)
-        for tid in range(1, self.tid_pool_size + 1):
-            self._free_tids.put_nowait(tid)
 
     # ------------------------------------------------------------------ #
     # 收包循环：按 TID 乱序分发
@@ -190,10 +263,31 @@ class ModbusConnection:
         except asyncio.CancelledError:
             raise
         except (asyncio.IncompleteReadError, ConnectionError, OSError):
-            self._alive = False
-            self._fail_all_pending(
-                ConnectionDead(f"connection '{self.name}' lost")
-            )
+            # 对端 EOF（readexactly 抛 IncompleteReadError）或 socket 报错：
+            # 即便从未读到一次完整回包，也要终结连接、失败在途请求、关本地
+            # socket、让等号的请求立刻报错，不必等到各自超时。
+            await self._handle_connection_lost()
+        finally:
+            # 退出循环（正常/异常都一样）后确保本地 socket 被关闭
+            self._close_writer()
+
+    async def _handle_connection_lost(self) -> None:
+        exc = self._mark_dead(f"connection '{self.name}' lost")
+        self._close_writer()
+        self._fail_all_pending(exc)
+        # 有 reader 待 await 时取消掉自己（close() 从外部调用时会走别的路径）
+        task = self._read_task
+        self._read_task = None
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+
+    def _close_writer(self) -> None:
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            try:
+                writer.close()
+            except (OSError, RuntimeError):
+                pass
 
     async def _read_exact(self, n: int) -> bytes:
         assert self._reader is not None
@@ -225,7 +319,9 @@ class ModbusConnection:
         if not item.future.done():
             item.future.set_result((tid, pdu))
 
-    def _note_stray(self, tid: int, unit: int, pdu: bytes, detail: str = "late frame") -> None:
+    def _note_stray(
+        self, tid: int, unit: int, pdu: bytes, detail: str = "late frame"
+    ) -> None:
         self._prune_graveyard()
         fc = pdu[0] if pdu else None
         record = _Grave(
@@ -258,25 +354,38 @@ class ModbusConnection:
             raise ValueError("unit id must be within 0..255")
         if not 0 <= address <= 0xFFFF:
             raise ValueError("register address must be within 0..65535")
-        if not self._alive:
+        if self._terminal is not None or not self._alive:
             raise ConnectionDead(f"connection '{self.name}' is not alive")
 
         deadline = time.monotonic() + timeout
         tid = await self._acquire_tid(deadline)
-        future: asyncio.Future[tuple[int, bytes]] = asyncio.get_running_loop().create_future()
-        self._pending[tid] = _Pending(unit=unit, future=future, created_at=time.monotonic())
+        future: asyncio.Future[tuple[int, bytes]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._pending[tid] = _Pending(
+            unit=unit, future=future, created_at=time.monotonic()
+        )
 
         frame = self._build_read_request(tid, unit, address)
         try:
             async with self._write_lock:
-                assert self._writer is not None
-                self._writer.write(frame)
-                await self._writer.drain()
+                writer = self._writer
+                if writer is None or self._terminal is not None:
+                    raise ConnectionDead(f"connection '{self.name}' is not alive")
+                writer.write(frame)
+                await writer.drain()
+        except ConnectionDead:
+            self._pending.pop(tid, None)
+            self._free_tids.release(tid)
+            raise
         except (ConnectionError, OSError) as exc:
             self._pending.pop(tid, None)
-            self._free_tids.put_nowait(tid)
-            self._alive = False
-            raise ConnectionDead(f"write failed on '{self.name}': {exc}") from exc
+            self._free_tids.release(tid)
+            # 写失败即连接不可用：一并终止连接，让其他在途/等号请求尽快失败
+            dead = self._mark_dead(f"connection '{self.name}' lost on write: {exc}")
+            self._close_writer()
+            self._fail_all_pending(dead)
+            raise dead from exc
 
         remaining = deadline - time.monotonic()
         try:
@@ -290,41 +399,37 @@ class ModbusConnection:
                 detail=f"timed out unit={unit} addr={address}",
             )
             self._timeouts += 1
-            self._free_tids.put_nowait(tid)
+            self._free_tids.release(tid)
             raise ReadTimeout(
                 f"no response within {timeout}s (unit={unit}, addr={address})",
                 tid=tid,
             )
         except ModbusError:
-            self._free_tids.put_nowait(tid)
+            self._free_tids.release(tid)
             raise
         except Exception as exc:  # 连接被 reader 判死等
             self._pending.pop(tid, None)
-            self._free_tids.put_nowait(tid)
+            self._free_tids.release(tid)
             if isinstance(exc, ConnectionDead):
                 raise
             raise ModbusError(str(exc)) from exc
 
         # 正常回包：归还 TID，解析 PDU
-        self._free_tids.put_nowait(tid)
+        self._free_tids.release(tid)
         value = self._parse_read_response(pdu)
         return tid, value, unit
 
     async def _acquire_tid(self, deadline: float) -> int:
-        remaining = deadline - time.monotonic()
-        try:
-            return await asyncio.wait_for(
-                self._free_tids.get(), timeout=max(remaining, 0)
-            )
-        except TimeoutError:
-            raise PoolExhausted(
-                f"transaction id pool ({self.tid_pool_size}) exhausted before deadline"
-            )
+        return await self._free_tids.acquire(deadline)
 
     @staticmethod
     def _build_read_request(tid: int, unit: int, address: int) -> bytes:
         # MBAP: TID(2) 协议(2)=0 长度(2)=6 unit(1)；PDU: 功能码(1) 地址(2) 数量(2)=1
-        pdu = bytes([FC_READ_HOLDING]) + address.to_bytes(2, "big") + (1).to_bytes(2, "big")
+        pdu = (
+            bytes([FC_READ_HOLDING])
+            + address.to_bytes(2, "big")
+            + (1).to_bytes(2, "big")
+        )
         mbap = (
             tid.to_bytes(2, "big")
             + PROTOCOL_MODBUS.to_bytes(2, "big")
@@ -351,7 +456,7 @@ class ModbusConnection:
             name=self.name,
             alive=self._alive,
             tid_pool_size=self.tid_pool_size,
-            tids_available=self._free_tids.qsize(),
+            tids_available=self._free_tids.available,
             pending=len(self._pending),
             graveyard_size=len(self._graveyard),
             timeouts=self._timeouts,

@@ -8,17 +8,19 @@ MBAP 事务号（TID）乱序分发；请求超时后事务号立即回收，迟
 
 ```
 app/
-  modbus.py     # Modbus TCP 连接：TID 池、reader 收包循环、乱序分发、超时与墓碑机制
+  modbus.py     # Modbus TCP 连接：TID 池、reader 收包循环、乱序分发、超时与墓碑、断线清理
   manager.py    # 多连接管理器（命名连接、默认连接、独立生命周期）
   main.py       # FastAPI 路由与响应模型
 sample/
-  meter_server.py  # 样例电表：真实 TCP、功能码 03、按单元号变速、刻意乱序回包、黑表
+  meter_server.py  # 样例电表：真实 TCP、功能码 03、按单元号变速、刻意乱序回包、黑表、
+                   # 可选控制口主动断开连接（模拟掉线）
 tests/
-  test_gateway.py  # 6 个关键行为测试（pytest）
+  test_gateway.py  # 10 个关键行为测试（pytest）
 scripts/
-  demo.sh       # 可直接运行的演示请求（compose / 本地 venv 两用）
-  dev-up.sh     # 无 Docker 时本地后台启动
-  dev-down.sh   # 停止本地进程
+  demo.sh           # 正常并发/超时/池耗尽/换连接演示（compose / 本地 venv 两用）
+  disconnect-demo.sh # 掉线清理演示：断开 -> 旧连接统计可查 -> 新连接照常读表
+  dev-up.sh         # 无 Docker 时本地后台启动
+  dev-down.sh       # 停止本地进程
 docker-compose.yml
 Dockerfile
 requirements.txt
@@ -57,7 +59,9 @@ requirements.txt
 - `GET /health`：健康检查与默认连接号
 - `POST /connections`：body `{"host": "...", "port": 5020}`，新开一条连接
 - `GET /connections`：列出所有连接与实时统计
-- `GET /connections/{name}/stats`：单连接统计 + 超时墓碑（graveyard）记录
+- `GET /connections/{name}/stats`：单连接统计 + 超时墓碑（graveyard）记录；
+  连接断开后仍可按**旧连接号**查询断线时的累计统计（`alive=false`、
+  `pending=0`、`tids_available=0`），不会报 500
 
 ## 关键机制
 
@@ -102,11 +106,30 @@ reader 收到任何帧，先查 `_pending`：
 `POST /connections` 新开连接，旧连接上尚未超时的 `Future` 仍由旧连接的
 reader 等待；关闭一条连接只失败它自己的在途请求。
 
+### 5. 掉线清理（对端 TCP EOF）
+
+reader 的 `readexactly` 遇到 EOF（`IncompleteReadError`）或 socket 报错时，
+**即使一个完整回包都没读到**，也立即执行一次性的终结清理：
+
+- 把连接标记为终结（`_terminal`，重复触发只做一次）；
+- 失败 `_pending` 中所有在途请求（`ConnectionDead`）——已发出的读表
+  立刻结束，不必等到自己的 timeout；
+- 让所有还在等事务号的请求收到 `ConnectionDead` 并退出等号队列——
+  `_TidPool.mark_dead()` 一次性唤醒全部 waiter；
+- 关闭本地 `StreamWriter`（socket），`tids_available` 归 0；
+- reader 任务自行退出，不再占用事件循环。
+
+`write`/`drain` 报错时同样走终结清理。断线后的连接仍保留在管理器表里，
+因此 `GET /connections` 与 `GET /connections/{旧连接号}/stats` 都能看到
+它的累计统计（`alive=false`、`pending=0`、`tids_available=0`）；用旧连接号
+读表返回 `503` 而不是 `500`。其他连接对象完全不受影响。
+
 ## 用 Docker Compose 运行
 
 ```bash
 docker compose up -d --build
-./scripts/demo.sh
+./scripts/demo.sh              # 正常场景
+./scripts/disconnect-demo.sh   # 掉线清理场景
 ```
 
 compose 内 `TID_POOL_SIZE=3`（刻意缩小事务号池）。样例电表：
@@ -130,13 +153,15 @@ BLACK_REPLY_AFTER_MS=2000 docker compose up -d meter
 ```bash
 python3 -m venv --without-pip .venv        # 若无 pip，先 bootstrap
 .venv/bin/python get-pip.py                # 仅首次
-.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pip install -r requirements-dev.txt
 cp .env.example .env
 ./scripts/dev-up.sh
 BASE_URL=http://127.0.0.1:8000 METER_HOST=127.0.0.1 ./scripts/demo.sh
+BASE_URL=http://127.0.0.1:8000 METER_URL=http://127.0.0.1:5021 \
+  METER_HOST=127.0.0.1 ./scripts/disconnect-demo.sh
 ./scripts/dev-down.sh
 
-# 自动化测试（6 个关键行为用例）
+# 自动化测试（10 个关键行为用例）
 .venv/bin/python -m pytest tests/ -v
 ```
 
@@ -164,6 +189,34 @@ curl -X POST http://127.0.0.1:8000/connections \
   -H 'Content-Type: application/json' -d '{"host":"127.0.0.1","port":5020}'
 ```
 
+### 掉线清理演示请求（`scripts/disconnect-demo.sh` 的等价手动版）
+
+`docker compose` 内电表控制口为 `:5021`，可主动断开最近建立的一条连接，
+模拟电表掉线（网关侧收到 TCP EOF）。
+
+```bash
+# 1) 先把默认连接断开：网关 c1 收到 EOF
+curl -X POST http://127.0.0.1:5021/disconnect-latest
+
+# 2) 连接列表：c1 alive=false，pending=0，tids_available=0
+curl http://127.0.0.1:8000/connections
+
+# 3) 按旧连接号查断线时的累计统计：HTTP 200
+curl -i http://127.0.0.1:8000/connections/c1/stats
+
+# 4) 用旧连接号读表：HTTP 503（不是 500）
+curl -i "http://127.0.0.1:8000/meters/read?unit=1&address=100&timeout=1&connection=c1"
+
+# 5) 重开一条连接，照常读表
+curl -X POST http://127.0.0.1:8000/connections \
+  -H 'Content-Type: application/json' -d '{"host":"meter","port":5020}'
+curl "http://127.0.0.1:8000/meters/read?unit=1&address=100&timeout=2&connection=c2"
+```
+
+演示“已发出/等号请求立刻结束”：在 A 上挂 `timeout=30` 的慢读并占满池，
+再排入等号请求，然后 `disconnect-latest` —— 两者都会在毫秒级返回 503，
+而不是等满 30s。`scripts/disconnect-demo.sh` 会自动跑完整流程。
+
 ## 实测结果（本仓库环境，Python 3.11 + uvicorn 真实 TCP）
 
 1. **并发乱序**：unit 2/1/3 同时发起，回包到达顺序 1(50ms) → 3(300ms)
@@ -179,7 +232,19 @@ curl -X POST http://127.0.0.1:8000/connections \
    后号立即回收，新请求无需等迟到包即成功。
 5. **换连接**：c1 上挂 800ms 慢读期间新建 c2 读快表立即成功，关闭 c2
    后 c1 的慢读照常完成。
-6. **自动化测试**：`pytest` 6/6 通过。
+6. **掉线清理**（本地真实 TCP，`scripts/disconnect-demo.sh`）：
+   - 通过电表控制口断开 A：A 上 `timeout=30` 的慢读在 **0.26s** 内以
+     HTTP 503 结束，而不是等满 30s；
+   - 事务号池占满后排在队列里的等号请求在断线后 **0.05s** 内返回 503；
+   - `GET /connections` 中 A 为 `alive=false, pending=0, tids_available=0`，
+     `frames_received` 保留断线前的累计值；对照连接 B 仍 `alive=true`、
+     `tids_available=3` 并照常读表；
+   - `GET /connections/{A}/stats` 返回 **HTTP 200**（修复前是 500）；
+   - 用旧连接号 A 读表返回 **503**（修复前在途请求会因 TID 归还撞上重置的
+     满队列抛 `QueueFull`，叠成 500）；
+   - 新开连接 C 照常读表。
+7. **自动化测试**：`pytest` 10/10 通过（含 3 个断线清理用例和电表控制口
+   用例）。
 
 ## 配置（环境变量）
 
@@ -189,6 +254,7 @@ curl -X POST http://127.0.0.1:8000/connections \
 | `TID_POOL_SIZE` | `8` | 每条连接的事务号池大小（1..65535） |
 | `METER1/2/3_DELAY_MS` | 50/800/300 | 样例表各单元延迟 |
 | `BLACK_REPLY_AFTER_MS` | `0` | 9 号黑表迟到回包毫秒数，0=永不回 |
+| `METER_CONTROL_PORT` | 未设置（关闭） | 样例电表控制口；compose 内为 `5021`，提供 `POST /disconnect-all` 与 `POST /disconnect-latest` |
 
 ## 未完成项 / 已知边界
 
@@ -197,8 +263,14 @@ curl -X POST http://127.0.0.1:8000/connections \
   进程完成的，容器内命令与本地一致（同一镜像两个启动命令）。
 - 只实现读单个保持寄存器（功能码 03，quantity=1）；样例表顺带支持
   06 回显，网关未暴露写接口。
-- 没有断线自动重连，连接断开后该连接返回 503，可重新 POST 新连接；
-  如需保持连接名稳定，后续可在 manager 层加带退避的重连。
+- 断线后**不做自动重连**，旧连接保留为不可用、可查统计；需重新
+  `POST /connections`（或调用 `ModbusConnection.reconnect()`）。未做成
+  按原连接号原地重连：等号请求/在途请求已按断线结束，原地换 socket 会
+  让“断线”语义与统计对账变复杂，留给后续按需实现。
+- 未提供“删除/遗忘旧连接”的 API：断开的连接对象会一直留在管理器表里
+  （仅占少量内存），统计可长期按旧连接号查询；若连接反复掉线重建，需要
+  后续加 `DELETE /connections/{name}` 或历史条数上限。
 - 无鉴权/限流，定位为厂务内网服务。
+- 样例电表控制口是无鉴权的演示辅助口，仅用于本地/演示，不是生产组件。
 - Modbus TCP 仅靠 16 位 TID 关联请求，TID 复用与极端迟到帧的协议级
   歧义见上文“关键机制 3”的说明，靠大 TID 池 + 调用方超时缓解。

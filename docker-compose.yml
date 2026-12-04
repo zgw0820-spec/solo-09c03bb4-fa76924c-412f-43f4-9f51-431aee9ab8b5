@@ -6,6 +6,8 @@ services:
     environment:
       METER_HOST: "0.0.0.0"
       METER_PORT: "5020"
+      # 掉线演示控制口：POST /disconnect-all 或 /disconnect-latest
+      METER_CONTROL_PORT: "5021"
       # 快表 50ms / 慢表 800ms / 中速 300ms；9 号为黑表
       METER1_DELAY_MS: "50"
       METER2_DELAY_MS: "800"
@@ -14,6 +16,7 @@ services:
       BLACK_REPLY_AFTER_MS: "0"
     ports:
       - "5020:5020"
+      - "5021:5021"
     healthcheck:
       cmd: ["CMD-SHELL", "python -c \"import socket,sys; s=socket.create_connection(('127.0.0.1',5020),2); s.close()\" || exit 1"]
       interval: 5s
